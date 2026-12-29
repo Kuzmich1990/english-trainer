@@ -1,87 +1,113 @@
-
 import os
 import time
+import json
+import threading
+import http.server
 import requests
 import telebot
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-AI_API_KEY = os.environ.get("AI_API_KEY", "")
+BOT_TOKEN = os.environ.get("BOT_TOKEN")
+AI_API_KEY = os.environ.get("AI_API_KEY")
 AI_BASE_URL = os.environ.get("AI_BASE_URL", "https://api.deepseek.com")
 AI_MODEL = os.environ.get("AI_MODEL", "deepseek-chat")
 
 print("=== STARTUP DIAGNOSTICS ===")
-print(f"BOT_TOKEN set: {bool(BOT_TOKEN)} (len {len(BOT_TOKEN)} )")
-print(f"AI_API_KEY set: {bool(AI_API_KEY)}, len {len(AI_API_KEY)} , starts with: {AI_API_KEY[:5]}...")
+print(f"BOT_TOKEN set: {bool(BOT_TOKEN)}")
+print(f"AI_API_KEY set: {bool(AI_API_KEY)}, starts with: {(AI_API_KEY or '')[:4]}...")
 print(f"AI_BASE_URL: {AI_BASE_URL}")
 print(f"AI model: {AI_MODEL}")
 
-bot = telebot.TeleBot(BOT_TOKEN)
+bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
 SYSTEM_PROMPT = (
     "You are a friendly English tutor bot. "
     "Reply ONLY in simple English. "
     "Keep replies short (2-4 sentences). "
-    "If the user makes a grammar mistake, "
-    "first respond to the meaning, then show the corrected phrase like: "
-    "\"Better: \\\"...corrected sentence...\\\".\" "
+    "If the user makes a grammar mistake, first respond to the meaning, "
+    "then show the corrected phrase like: "
+    "Better: \"...corrected sentence...\". "
     "Encourage the user and sometimes ask a follow-up question."
 )
 
 histories = {}
-API_URL = AI_BASE_URL.rstrip("/") + "/chat/completions"
+MAX_HISTORY = 8
 
 
-def ask_ai(chat_id, user_text):
-    history = histories.setdefault(chat_id, [{"role": "system", "content": SYSTEM_PROMPT}])
+def ai_reply(chat_id, user_text):
+    history = histories.setdefault(chat_id, [])
     history.append({"role": "user", "content": user_text})
-    if len(history) > 21:
-        history = [history[0]] + history[-20:]
-        histories[chat_id] = history
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history[-MAX_HISTORY:]
+    url = AI_BASE_URL.rstrip("/") + "/chat/completions"
     try:
-        resp = requests.post(
-            API_URL,
-            headers={"Authorization": "Bearer " + AI_API_KEY, "Content-Type": "application/json"},
-            json={"model": AI_MODEL, "messages": history, "max_tokens": 300, "temperature": 0.7},
+        r = requests.post(
+            url,
+            headers={
+                "Authorization": "Bearer " + AI_API_KEY,
+                "Content-Type": "application/json",
+            },
+            json={"model": AI_MODEL, "messages": messages, "max_tokens": 200},
             timeout=60,
         )
-        print(f"AI status: {resp.status_code}")
-        if resp.status_code != 200:
-            print(f"AI error: HTTP {resp.status_code} - {resp.text[:500]}")
+        print(f"AI status: {r.status_code}")
+        if r.status_code == 200:
+            data = r.json()
+            answer = data["choices"][0]["message"]["content"]
+            history.append({"role": "assistant", "content": answer})
+            histories[chat_id] = history[-MAX_HISTORY:]
+            print("AI reply:", answer[:120])
+            return answer
+        else:
+            print("AI error:", r.status_code, r.text[:300])
             return None
-        data = resp.json()
-        reply = data["choices"][0]["message"]["content"]
-        history.append({"role": "assistant", "content": reply})
-        return reply
     except Exception as e:
-        print(f"AI error: {e}")
+        print("AI exception:", e)
         return None
 
 
-@bot.message_handler(commands=["start"])
-def cmd_start(message):
-    bot.reply_to(
-        message,
-        "Hi! I am your English practice bot. Just write anything in English "
-        "— I will reply and gently correct your mistakes.",
-    )
-
-
-@bot.message_handler(func=lambda m: True)
+@bot.message_handler(content_types=["text"])
 def on_message(message):
     text = (message.text or "").strip()
     if not text:
         return
-    reply = ask_ai(message.chat.id, text)
-    if reply:
-        bot.reply_to(message, reply)
+    reply = ai_reply(message.chat.id, text)
+    if reply is None:
+        bot.reply_to(message, "Sorry, something went wrong. Please try again in a moment.")
     else:
-        bot.reply_to(message, "Репетитор временно недоступен, попробуй ещё раз через минуту \U0001F64F")
+        bot.reply_to(message, reply)
 
 
-while True:
+# Keep-alive web server: Render expects an open port on web services
+PORT = int(os.environ.get("PORT", "10000"))
+
+
+class HealthHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Bot is running")
+
+    def log_message(self, *args):
+        pass
+
+
+def run_server():
     try:
-        print("Bot starting polling...")
-        bot.infinity_polling(skip_pending=True, timeout=20, long_polling_timeout=10)
+        http.server.HTTPServer(("0.0.0.0", PORT), HealthHandler).serve_forever()
     except Exception as e:
-        print(f"Polling error (will retry in 5s): {e}")
-        time.sleep(5)
+        print("Health server error:", e)
+
+
+def run_polling():
+    print("Bot starting polling...")
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True, timeout=30)
+        except Exception as e:
+            print("Polling error (will retry in 5s):", e)
+            time.sleep(5)
+
+
+threading.Thread(target=run_server, daemon=True).start()
+print(f"Health server started on port {PORT}")
+run_polling()
