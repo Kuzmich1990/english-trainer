@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-# English Daily — тренажёр английского в Telegram. Версия 2: ИИ-репетитор (Mistral).
+# English Daily — тренажёр английского в Telegram. Версия 3: ИИ-репетитор (Mistral) + подробная диагностика в логах.
 # Токены берём из переменных окружения BOT_TOKEN и AI_API_KEY — они НЕ должны быть в коде!
 
 import os
 import threading
 from http.server import HTTPServer, BaseHTTPRequestHandler
+
 
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -16,244 +17,146 @@ class HealthHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
 
+    def log_message(self, format, *args):
+        return
+
+
 def run_http():
     port = int(os.environ.get('PORT', 10000))
     HTTPServer(('0.0.0.0', port), HealthHandler).serve_forever()
 
+
 threading.Thread(target=run_http, daemon=True).start()
 
-import json
+# ---------- Диагностика при запуске ----------
+print('=== STARTUP DIAGNOSTICS ===', flush=True)
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '')
+AI_API_KEY = os.environ.get('AI_API_KEY', '')
+print('BOT_TOKEN set:', bool(BOT_TOKEN), '(len', len(BOT_TOKEN), ')', flush=True)
+if AI_API_KEY:
+    print('AI_API_KEY set: True, len', len(AI_API_KEY), ', starts with:', AI_API_KEY[:4] + '...', flush=True)
+else:
+    print('AI_API_KEY set: False — переменная НЕ задана!', flush=True)
+
 import requests
 import telebot
 from telebot import types
 
-BOT_TOKEN = os.environ.get("BOT_TOKEN")
-if not BOT_TOKEN:
-    raise SystemExit("Ошибка: не задана переменная окружения BOT_TOKEN")
+API_URL = 'https://api.mistral.ai/v1/chat/completions'
+API_MODEL = os.environ.get('AI_API_MODEL', 'mistral-small-latest')
+print('AI model:', API_MODEL, flush=True)
 
-AI_API_KEY = os.environ.get("AI_API_KEY")
-if not AI_API_KEY:
-    raise SystemExit("Ошибка: не задана переменная окружения AI_API_KEY")
+bot = telebot.TeleBot(BOT_TOKEN, threaded=True)
 
-AI_URL = "https://api.mistral.ai/v1/chat/completions"
-AI_MODEL = "mistral-small-latest"
+LEVELS = ['A1', 'A2', 'B1']
+user_levels = {}   # chat_id -> уровень
+user_topics = {}   # chat_id -> текущая тема урока
+histories = {}     # chat_id -> история диалога
 
-bot = telebot.TeleBot(BOT_TOKEN)
-
-# ---------- Учебный контент ----------
-
-LEVELS = {
-    "A1": "Beginner",
-    "A2": "Elementary",
-    "B1": "Intermediate",
-}
-
-# Мини-уроки: тема -> фразы (по уровню пока упрощённо, общие)
 LESSONS = {
-    "cafe": {
-        "title": "☕ At the cafe",
-        "phrases": [
-            ("Can I see the menu, please?", "Можно посмотреть меню?"),
-            ("I would like a coffee, please.", "Я хотел(а) бы кофе, пожалуйста."),
-            ("How much is it?", "Сколько это стоит?"),
-            ("Could I have the bill?", "Можно счёт?"),
-            ("It was delicious!", "Было очень вкусно!"),
-        ],
-        "words": [
-            ("a menu", "меню"),
-            ("a coffee", "кофе"),
-            ("the bill", "счёт"),
-            ("delicious", "вкусный"),
-            ("to order", "заказывать"),
-        ],
-    },
-    "work": {
-        "title": "💼 At work",
-        "phrases": [
-            ("I have a meeting at 10.", "У меня встреча в 10."),
-            ("Could you send me the file?", "Можешь прислать мне файл?"),
-            ("I am working on the project.", "Я работаю над проектом."),
-            ("Let\'s discuss it later.", "Давай обсудим это позже."),
-            ("Sorry, I am busy right now.", "Извини, я сейчас занят(а)."),
-        ],
-        "words": [
-            ("a meeting", "встреча"),
-            ("a file", "файл"),
-            ("a project", "проект"),
-            ("busy", "занятой"),
-            ("later", "позже"),
-        ],
-    },
-    "travel": {
-        "title": "✈️ Traveling",
-        "phrases": [
-            ("Where is the train station?", "Где находится вокзал?"),
-            ("One ticket to Minsk, please.", "Один билет в Минск, пожалуйста."),
-            ("What time does it leave?", "Во сколько он отправляется?"),
-            ("I am looking for a hotel.", "Я ищу гостиницу."),
-            ("How far is it?", "Как далеко это?"),
-        ],
-        "words": [
-            ("a station", "станция/вокзал"),
-            ("a ticket", "билет"),
-            ("to leave", "отправляться"),
-            ("a hotel", "гостиница"),
-            ("far", "далеко"),
-        ],
-    },
+    'Кафе и ресторан': ['the bill — счёт', 'a menu — меню', 'to order — заказывать', 'delicious — очень вкусный', 'a tip — чаевые'],
+    'Работа и встречи': ['a meeting — встреча', 'a deadline — срок', 'a colleague — коллега', 'busy — занятой', 'an email — письмо'],
+    'Знакомство': ['a name — имя', 'from — из (города, страны)', 'to work — работать', 'nice to meet you — приятно познакомиться', 'a hobby — хобби'],
+    'Путешествия': ['a trip — поездка', 'a ticket — билет', 'a hotel — отель', 'to book — бронировать', 'a suitcase — чемодан'],
 }
 
-user_levels = {}    # telegram_id -> уровень
-user_progress = {}  # telegram_id -> множество пройденных тем
-chat_history = {}   # telegram_id -> список сообщений диалога для ИИ
+LEVEL_PROMPTS = {
+    'A1': 'You are a friendly English tutor for a beginner (A1). Use very simple short sentences (max 10 words). Reply in English. Gently correct the user\'s mistakes, then answer and ask one simple question.',
+    'A2': 'You are a friendly English tutor for elementary level (A2). Use simple everyday sentences. Reply in English. Gently correct mistakes, then answer and ask a question to keep the conversation going.',
+    'B1': 'You are a friendly English tutor for intermediate level (B1). Speak naturally but clearly. Reply in English. Correct noticeable mistakes briefly, then answer and ask a follow-up question.',
+}
 
-# ---------- Клавиатуры ----------
 
-def level_keyboard():
-    kb = types.InlineKeyboardMarkup()
-    kb.row(types.InlineKeyboardButton("🟢 A1 — Beginner", callback_data="level:A1"))
-    kb.row(types.InlineKeyboardButton("🟡 A2 — Elementary", callback_data="level:A2"))
-    kb.row(types.InlineKeyboardButton("🟠 B1 — Intermediate", callback_data="level:B1"))
-    return kb
+def build_messages(chat_id, user_text):
+    level = user_levels.get(chat_id, 'A1')
+    system = LEVEL_PROMPTS[level]
+    topic = user_topics.get(chat_id)
+    if topic:
+        system += ' The user is learning the topic "' + topic + '". Lesson words: ' + ', '.join(LESSONS[topic]) + '. If the user uses one of these words, praise them.'
+    msgs = [{'role': 'system', 'content': system}]
+    msgs.extend(histories.get(chat_id, [])[-10:])
+    msgs.append({'role': 'user', 'content': user_text})
+    return msgs
 
-def topics_keyboard():
-    kb = types.InlineKeyboardMarkup()
-    kb.row(types.InlineKeyboardButton("☕ Кафе", callback_data="topic:cafe"))
-    kb.row(types.InlineKeyboardButton("💼 Работа", callback_data="topic:work"))
-    kb.row(types.InlineKeyboardButton("✈️ Путешествия", callback_data="topic:travel"))
-    return kb
 
-# ---------- ИИ-репетитор ----------
-
-def ai_reply(chat_id, user_text):
-    """Спрашивает Mistral и возвращает текст ответа репетитора."""
-    level = user_levels.get(chat_id, "A1")
-    level_names = {"A1": "beginner (very simple sentences)", "A2": "elementary", "B1": "intermediate"}
-    system_prompt = (
-        "You are a friendly English tutor in a Telegram bot. The student's level is "
-        + level_names.get(level, "beginner") + ". "
-        "Reply in simple English, keep answers short (2-4 sentences). "
-        "Encourage the student to write. If the student makes a grammar or spelling mistake, "
-        "gently correct it: first give the correct version, then briefly explain why. "
-        "Keep the conversation going with a small question when it fits."
-    )
-
-    history = chat_history.setdefault(chat_id, [])
-    messages = [{"role": "system", "content": system_prompt}] + history
-    messages.append({"role": "user", "content": user_text})
-
-    resp = requests.post(
-        AI_URL,
-        headers={
-            "Authorization": "Bearer " + AI_API_KEY,
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": AI_MODEL,
-            "messages": messages,
-            "temperature": 0.6,
-            "max_tokens": 300,
-        },
-        timeout=60,
-    )
-
-    if resp.status_code != 200:
-        # Печатаем ошибку в логи Render, чтобы её было видно при отладке
-        print("AI error: HTTP", resp.status_code, resp.text[:500])
-        resp.raise_for_status()
-
-    data = resp.json()
-    answer = data["choices"][0]["message"]["content"].strip()
-
-    # Помним последние 10 реплик диалога
-    history.append({"role": "user", "content": user_text})
-    history.append({"role": "assistant", "content": answer})
-    if len(history) > 20:
-        del history[:-20]
-
-    return answer
-
-# ---------- Обработчики ----------
-
-@bot.message_handler(commands=["start"])
-def cmd_start(message):
-    chat_history.pop(message.chat.id, None)
-    bot.send_message(
-        message.chat.id,
-        "Привет! 👋 Я тренажёр английского прямо в Telegram.\n\n"
-        "Как это работает:\n"
-        "1. Выбираешь уровень\n"
-        "2. Получаешь мини-урок: живые фразы на реальную тему\n"
-        "3. Слова из урока запоминаешь с повторениями\n"
-        "4. Просто пишешь мне на английском — я отвечаю как репетитор и поправляю ошибки\n\n"
-        "Выбери свой уровень:",
-        reply_markup=level_keyboard(),
-    )
-
-@bot.message_handler(commands=["lesson"])
-def cmd_lesson(message):
-    if message.chat.id not in user_levels:
-        bot.send_message(message.chat.id, "Сначала выбери уровень: /start")
-        return
-    bot.send_message(message.chat.id, "Какая тема интересует?", reply_markup=topics_keyboard())
-
-@bot.message_handler(commands=["help"])
-def cmd_help(message):
-    bot.send_message(
-        message.chat.id,
-        "Команды:\n"
-        "/start — выбрать уровень (и начать диалог заново)\n"
-        "/lesson — получить мини-урок\n"
-        "/help — эта справка\n\n"
-        "Любое обычное сообщение — это разговор с репетитором: пиши на английском, "
-        "он ответит и мягко поправит ошибки.",
-    )
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("level:"))
-def on_level(call):
-    level = call.data.split(":")[1]
-    user_levels[call.message.chat.id] = level
-    chat_history.pop(call.message.chat.id, None)
-    bot.answer_callback_query(call.id, f"Уровень выбран: {level}")
-    bot.edit_message_text(
-        f"Отлично! Твой уровень: {level} — {LEVELS[level]}.\n"
-        "Теперь выбери тему урока:",
-        call.message.chat.id,
-        call.message.message_id,
-        reply_markup=topics_keyboard(),
-    )
-
-@bot.callback_query_handler(func=lambda c: c.data.startswith("topic:"))
-def on_topic(call):
-    chat_id = call.message.chat.id
-    topic = call.data.split(":")[1]
-    lesson = LESSONS[topic]
-    phrases = "\n".join(f"🔹 {en}\n   {ru}" for en, ru in lesson["phrases"])
-    words = ", ".join(f"{en} — {ru}" for en, ru in lesson["words"])
-    user_progress.setdefault(chat_id, set()).add(topic)
-    bot.answer_callback_query(call.id)
-    bot.edit_message_text(
-        f"{lesson['title']}\n\n{phrases}\n\n"
-        f"📚 Слова урока:\n{words}\n\n"
-        "Напиши предложение с одним из этих слов — я отвечу и поправлю, если что-то не так!",
-        chat_id,
-        call.message.message_id,
-    )
-
-# Любой текст — разговор с ИИ-репетитором
-@bot.message_handler(func=lambda m: True)
-def tutor_chat(message):
+def ask_tutor(chat_id, user_text):
+    headers = {'Authorization': 'Bearer ' + AI_API_KEY, 'Content-Type': 'application/json'}
+    payload = {
+        'model': API_MODEL,
+        'messages': build_messages(chat_id, user_text),
+        'temperature': 0.6,
+        'max_tokens': 300,
+    }
     try:
-        answer = ai_reply(message.chat.id, message.text)
+        r = requests.post(API_URL, headers=headers, json=payload, timeout=45)
+        print('AI status:', r.status_code, flush=True)
+        if r.status_code != 200:
+            print('AI error: HTTP', r.status_code, '-', r.text[:400], flush=True)
+            return None
+        data = r.json()
+        reply = data['choices'][0]['message']['content'].strip()
+        print('AI reply:', reply[:120], flush=True)
+        return reply
     except Exception as e:
-        print("AI error:", repr(e)[:800])
-        bot.send_message(
-            message.chat.id,
-            "Репетитор временно недоступен, попробуй ещё раз через минуту 🙏",
-        )
-        return
-    bot.send_message(message.chat.id, answer)
+        print('AI exception:', type(e).__name__, '-', e, flush=True)
+        return None
 
-if __name__ == "__main__":
-    print("Бот запущен!")
-    bot.infinity_polling()
+
+FALLBACK = 'Репетитор временно недоступен, попробуй ещё раз через минуту 🙏'
+
+
+def remember(chat_id, role, content):
+    h = histories.setdefault(chat_id, [])
+    h.append({'role': role, 'content': content})
+    if len(h) > 12:
+        del h[:len(h) - 12]
+
+
+@bot.message_handler(commands=['start'])
+def cmd_start(m):
+    chat_id = m.chat.id
+    histories[chat_id] = []
+    user_topics.pop(chat_id, None)
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row('A1', 'A2', 'B1')
+    bot.send_message(chat_id, 'Привет! Я твой тренажёр английского English Daily.\nВыбери свой уровень — и начнём! 👇', reply_markup=kb)
+
+
+@bot.message_handler(commands=['lesson'])
+def cmd_lesson(m):
+    chat_id = m.chat.id
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    for topic in LESSONS:
+        kb.row(topic)
+    kb.row('A1', 'A2', 'B1')
+    bot.send_message(chat_id, 'Выбери тему урока 👇', reply_markup=kb)
+
+
+@bot.message_handler(content_types=['text'])
+def on_text(m):
+    chat_id = m.chat.id
+    text = m.text.strip()
+
+    if text in LEVELS:
+        user_levels[chat_id] = text
+        bot.send_message(chat_id, 'Отлично! Уровень ' + text + ' выбран. Репетитор будет говорить с тобой на этом уровне.\nПиши ему по-английски или нажми /lesson, чтобы взять слова урока.')
+        return
+
+    if text in LESSONS:
+        user_topics[chat_id] = text
+        words = '\n'.join('• ' + w for w in LESSONS[text])
+        bot.send_message(chat_id, '📚 Урок: ' + text + '\n\nСлова урока:\n' + words + '\n\nПопробуй составить предложение с одним из этих слов — репетитор его разберёт!')
+        return
+
+    reply = ask_tutor(chat_id, text)
+    if reply is None:
+        bot.send_message(chat_id, FALLBACK)
+        return
+
+    remember(chat_id, 'user', text)
+    remember(chat_id, 'assistant', reply)
+    bot.send_message(chat_id, reply)
+
+
+print('Bot starting polling...', flush=True)
+bot.infinity_polling(skip_pending=True)
