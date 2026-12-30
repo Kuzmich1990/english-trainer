@@ -10,7 +10,7 @@ import telebot
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 AI_BASE_URL = os.environ.get("AI_BASE_URL", "https://text.pollinations.ai/openai")
 AI_MODEL = os.environ.get("AI_MODEL", "openai")
-
+AI_API_KEY = os.environ.get("AI_API_KEY", "")
 print("=== STARTUP DIAGNOSTICS ===")
 print(f"BOT_TOKEN set: {bool(BOT_TOKEN)}")
 print(f"AI_BASE_URL: {AI_BASE_URL}")
@@ -40,7 +40,10 @@ def ask_ai(text):
         ],
         "max_tokens": 300,
     }
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {AI_API_KEY}",
+    }
     for attempt in range(3):
         for url in endpoints:
             try:
