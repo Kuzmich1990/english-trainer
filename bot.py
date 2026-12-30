@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
-# English Daily bot — version 12 (higher max_tokens, raw logging, quiet polling)
+# English Daily bot — version 13 (word of the day added)
 import os
+import json
 import time
+import random
 import threading
+from datetime import datetime, timezone
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
 import telebot
@@ -38,6 +41,44 @@ SYSTEM_PROMPT = (
     "then show the corrected sentence, like: 'Correct: ...' "
     "Then ask one short follow-up question to keep the conversation going."
 )
+
+# ---------- WORD OF THE DAY ----------
+
+WORDS = [
+    ("serendipity", "ˌserənˈdɪpəti", "счастливая случайность", "Finding that cafe was pure serendipity."),
+    ("grateful", "ˈɡreɪtfʊl", "благодарный", "I am grateful for your help."),
+    ("improve", "ɪmˈpruːv", "улучшать(ся)", "I want to improve my English."),
+    ("challenge", "ˈtʃælɪndʒ", "вызов, сложная задача", "Learning English is a fun challenge."),
+    ("achieve", "əˈtʃiːv", "достигать", "You can achieve your goals."),
+    ("confident", "ˈkɒnfɪdənt", "уверенный", "I feel confident when I speak English."),
+    ("journey", "ˈdʒɜːni", "путешествие", "Learning a language is a long journey."),
+    ("habit", "ˈhæbɪt", "привычка", "Practice every day and it becomes a habit."),
+    ("curious", "ˈkjʊəriəs", "любознательный", "Curious people learn faster."),
+    ("progress", "ˈprəʊɡres", "прогресс", "A little progress every day."),
+    ("mistake", "mɪˈsteɪk", "ошибка", "Every mistake helps you learn."),
+    ("purpose", "ˈpɜːpəs", "цель, смысл", "I learn English with a purpose."),
+    ("fluent", "ˈfluːənt", "беглый (о речи)", "Someday I will speak fluent English."),
+    ("opportunity", "ˌɒpəˈtjuːnəti", "возможность", "Every day is an opportunity to practice."),
+    ("believe", "bɪˈliːv", "верить", "Believe in yourself."),
+]
+
+WORDS_FILE = "used_words.json"
+
+def load_used():
+    try:
+        with open(WORDS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+def save_used(data):
+    try:
+        with open(WORDS_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except OSError as e:
+        print(f"Words file error: {type(e).__name__}: {e}")
+
+# ---------- AI ----------
 
 def extract_reply(data):
     try:
@@ -105,6 +146,8 @@ def ask_ai(chat_id, text):
     print("AI error: all attempts failed")
     return None
 
+# ---------- HEALTH SERVER ----------
+
 class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -122,6 +165,8 @@ def run_health_server():
 
 threading.Thread(target=run_health_server, daemon=True).start()
 
+# ---------- HANDLERS ----------
+
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
     HISTORY.pop(message.chat.id, None)
@@ -131,6 +176,7 @@ def cmd_start(message):
         "Пиши мне по-русски или по-английски — я помогу учить язык: "
         "отвечу на русском с английским переводом, а когда напишешь по-английски — "
         "буду общаться на английском и исправлять ошибки.\n"
+        "Каждый день — новое слово: /word\n"
         "Начнём? Напиши что-нибудь!"
     )
 
@@ -138,6 +184,33 @@ def cmd_start(message):
 def cmd_clear(message):
     HISTORY.pop(message.chat.id, None)
     bot.reply_to(message, "Память очищена. Начинаем заново! О чём поговорим?")
+
+@bot.message_handler(commands=["word"])
+def cmd_word(message):
+    user_id = str(message.chat.id)
+    used = load_used()
+    user_used = used.get(user_id, [])
+
+    available = [w for w in WORDS if w[0] not in user_used]
+    if not available:
+        user_used = []
+        available = WORDS
+
+    word = random.choice(available)
+    user_used.append(word[0])
+    used[user_id] = user_used
+    save_used(used)
+
+    now = datetime.now(timezone.utc).strftime("%d.%m.%Y")
+    bot.send_message(
+        message.chat.id,
+        f"📅 Слово дня — {now}\n\n"
+        f"🔤 <b>{word[0]}</b>  [{word[1]}]\n"
+        f"🇷🇺 {word[2]}\n\n"
+        f"💬 {word[3]}\n\n"
+        f"Напиши своё предложение с этим словом — я проверю! ✍️",
+        parse_mode="HTML",
+    )
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def any_text(message):
