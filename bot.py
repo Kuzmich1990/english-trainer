@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# English Daily bot — version 10 (aiai.by + memory + RU/EN bilingual mode)
+# English Daily bot — version 12 (higher max_tokens, raw logging, quiet polling)
 import os
 import time
 import threading
@@ -10,16 +10,19 @@ import telebot
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 AI_BASE_URL = os.environ.get("AI_BASE_URL", "https://api.aiai.by")
 AI_MODEL = os.environ.get("AI_MODEL", "deepseek-v4.1-flash")
+AI_MODEL_FALLBACK = os.environ.get("AI_MODEL_FALLBACK", "")
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
+AI_MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "1500"))
 
-# Dialog memory: chat_id -> list of messages {"role": ..., "content": ...}
 HISTORY = {}
-MAX_HISTORY = 10  # how many last messages we send to the model
+MAX_HISTORY = 10
 
 print("=== STARTUP DIAGNOSTICS ===")
 print(f"BOT_TOKEN set: {bool(BOT_TOKEN)}")
 print(f"AI_BASE_URL: {AI_BASE_URL}")
 print(f"AI model: {AI_MODEL}")
+print(f"AI fallback model: {AI_MODEL_FALLBACK or '(not set)'}")
+print(f"AI max_tokens: {AI_MAX_TOKENS}")
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
@@ -36,6 +39,19 @@ SYSTEM_PROMPT = (
     "Then ask one short follow-up question to keep the conversation going."
 )
 
+def extract_reply(data):
+    try:
+        msg = data["choices"][0]["message"]
+        content = (msg.get("content") or "").strip()
+        if content:
+            return content
+        reasoning = (msg.get("reasoning_content") or "").strip()
+        if reasoning:
+            print(f"AI note: content empty, only reasoning ({len(reasoning)} chars)")
+        return ""
+    except (KeyError, IndexError, TypeError):
+        return ""
+
 def ask_ai(chat_id, text):
     history = HISTORY.setdefault(chat_id, [])
     history.append({"role": "user", "content": text})
@@ -43,44 +59,50 @@ def ask_ai(chat_id, text):
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages += history[-MAX_HISTORY:]
 
+    models = [AI_MODEL]
+    if AI_MODEL_FALLBACK and AI_MODEL_FALLBACK != AI_MODEL:
+        models.append(AI_MODEL_FALLBACK)
+
     payload = {
-        "model": AI_MODEL,
         "messages": messages,
-        "max_tokens": 300,
+        "max_tokens": AI_MAX_TOKENS,
+        "temperature": 0.7,
     }
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {AI_API_KEY}",
     }
 
-    endpoints = [
-        AI_BASE_URL.rstrip("/") + "/v1/chat/completions",
-        AI_BASE_URL.rstrip("/"),
-    ]
+    url = AI_BASE_URL.rstrip("/") + "/v1/chat/completions"
 
     for attempt in range(3):
-        for url in endpoints:
+        for model in models:
+            payload["model"] = model
             try:
-                r = requests.post(url, json=payload, headers=headers, timeout=60)
+                r = requests.post(url, json=payload, headers=headers, timeout=120)
                 if r.status_code == 200:
-                    data = r.json()
-                    reply = data["choices"][0]["message"]["content"].strip()
-                    print(f"AI status: 200 (endpoint {url})")
-                    print(f"AI reply: {reply[:150]}")
+                    try:
+                        data = r.json()
+                    except ValueError:
+                        print(f"AI warning: not JSON from {model}: {r.text[:500]}")
+                        continue
+                    reply = extract_reply(data)
                     if reply:
+                        print(f"AI status: 200 (model {model}, attempt {attempt + 1})")
+                        print(f"AI reply: {reply[:150]}")
                         history.append({"role": "assistant", "content": reply})
                         if len(history) > MAX_HISTORY:
                             del history[:-MAX_HISTORY]
                         return reply
-                    print("AI warning: empty reply")
+                    print(f"AI warning: empty reply from {model}, raw: {r.text[:500]}")
                 else:
-                    print(f"AI error: HTTP {r.status_code} - {r.text[:200]}")
+                    print(f"AI error: HTTP {r.status_code} from {model}, raw: {r.text[:500]}")
             except Exception as e:
-                print(f"AI error: {e}")
-        # Failed: remove the user message so history stays clean
+                print(f"AI error: {type(e).__name__}: {e}")
         if history and history[-1]["role"] == "user":
             history.pop()
         time.sleep(3 * (attempt + 1))
+    print("AI error: all attempts failed")
     return None
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -130,4 +152,9 @@ def any_text(message):
         )
 
 print("Bot starting polling...")
-bot.infinity_polling(skip_pending=True)
+while True:
+    try:
+        bot.polling(non_stop=True, timeout=30, skip_pending=True)
+    except Exception as e:
+        print(f"Polling restarted after: {type(e).__name__}")
+        time.sleep(5)
