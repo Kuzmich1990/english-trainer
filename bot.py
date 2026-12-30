@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
-# English Daily bot — version 15.1 (levels A1-B2 + lessons + markdown cleanup)
+# English Daily bot — version 16 (levels + lessons + image cards for posts)
 import os
+import io
 import json
 import time
 import random
@@ -210,6 +211,110 @@ def clean_md(text):
         text = text.replace(mark, "")
     return text
 
+# ---------- CARD RENDERING ----------
+
+def find_font(size, bold=False):
+    from PIL import ImageFont
+    names = ["DejaVuSans-Bold.ttf", "DejaVuSans.ttf"] if bold else ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf"]
+    dirs = [
+        "/usr/share/fonts/truetype/dejavu",
+        "/usr/share/fonts/dejavu",
+        "/usr/share/fonts",
+        os.path.dirname(os.path.abspath(__file__)),
+    ]
+    for d in dirs:
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.exists(p):
+                try:
+                    return ImageFont.truetype(p, size)
+                except Exception:
+                    pass
+    return ImageFont.load_default()
+
+def make_card(word):
+    """Рисует карточку слова дня на фирменном фоне. Возвращает BytesIO с PNG."""
+    from PIL import Image, ImageDraw, ImageFont
+    W, H = 1080, 1350
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    bg_path = os.path.join(script_dir, "card_bg.png")
+    img = None
+    if os.path.exists(bg_path):
+        try:
+            bg = Image.open(bg_path).convert("RGB")
+            scale = max(W / bg.width, H / bg.height)
+            bg = bg.resize((int(bg.width * scale) + 1, int(bg.height * scale) + 1), Image.LANCZOS)
+            left = (bg.width - W) // 2
+            top = (bg.height - H) // 2
+            img = bg.crop((left, top, left + W, top + H))
+        except Exception as e:
+            print(f"Card: background failed ({type(e).__name__}: {e})")
+    if img is None:
+        img = Image.new("RGB", (W, H), (14, 20, 36))
+        d0 = ImageDraw.Draw(img)
+        for i in range(H):
+            t = i / H
+            d0.line([(0, i), (W, i)], fill=(14 + int(8 * t), 20 + int(18 * t), 36 + int(26 * t)))
+    draw = ImageDraw.Draw(img)
+
+    def centered(text, y, font, fill=(255, 255, 255)):
+        if not text:
+            return
+        x1, _, x2, _ = draw.textbbox((0, 0), text, font=font)
+        x = (W - (x2 - x1)) // 2
+        draw.text((x + 3, y + 3), text, font=font, fill=(0, 0, 0))
+        draw.text((x, y), text, font=font, fill=fill)
+
+    def wrap(text, font, max_w):
+        lines, cur = [], ""
+        for w_ in text.split():
+            test = (cur + " " + w_).strip()
+            if draw.textbbox((0, 0), test, font=font)[2] <= max_w:
+                cur = test
+            else:
+                if cur:
+                    lines.append(cur)
+                cur = w_
+        if cur:
+            lines.append(cur)
+        return lines
+
+    GOLD = (255, 213, 110)
+    LIGHT = (240, 240, 248)
+    SOFT = (205, 205, 218)
+
+    f_head = find_font(36, bold=True)
+    centered("СЛОВО ДНЯ", 150, f_head, GOLD)
+    centered(minsk_now().strftime("%d.%m.%Y"), 200, f_head, SOFT)
+
+    f_word = find_font(170, bold=True)
+    for size in range(170, 59, -10):
+        f_word = find_font(size, bold=True)
+        if draw.textbbox((0, 0), word[0], font=f_word)[2] <= W - 160:
+            break
+    centered(word[0], 420, f_word, LIGHT)
+
+    f_ipa = find_font(64)
+    centered(word[1], 630, f_ipa, GOLD)
+
+    f_tr = find_font(72, bold=True)
+    centered(word[2], 740, f_tr, LIGHT)
+
+    f_ex = find_font(46)
+    ex_lines = wrap(word[3], f_ex, W - 200)
+    y = 900
+    for ln in ex_lines:
+        centered(ln, y, f_ex, SOFT)
+        y += 62
+
+    f_bot = find_font(42, bold=True)
+    centered("@english_daily_by", 1230, f_bot, GOLD)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    return buf
+
 def word_post_text(word):
     return (
         f"📅 Слово дня — {minsk_now().strftime('%d.%m.%Y')}\n\n"
@@ -217,6 +322,16 @@ def word_post_text(word):
         f"💬 {word[3]}\n\n"
         f"✍️ Напиши своё предложение с этим словом — бот-репетитор проверит: @english_daily_lesson_bot"
     )
+
+def send_word_card(chat_id, word):
+    text = word_post_text(word)
+    try:
+        buf = make_card(word)
+        bot.send_photo(chat_id, buf, caption=text, parse_mode="HTML")
+        print(f"Card sent: {word[0]}")
+    except Exception as e:
+        print(f"Card error: {type(e).__name__}: {e} — fallback to text")
+        bot.send_message(chat_id, text, parse_mode="HTML")
 
 def level_keyboard():
     kb = types.InlineKeyboardMarkup()
@@ -268,8 +383,7 @@ def send_lesson(chat_id, uid):
 def extract_reply(data):
     try:
         msg = data["choices"][0]["message"]
-        content = (msg.get("content") or "").strip()
-        return content
+        return (msg.get("content") or "").strip()
     except (KeyError, IndexError, TypeError):
         return ""
 
@@ -350,7 +464,7 @@ def scheduler_loop():
         word = WORDS[day_index]
         target_chat = CHANNEL_ID or CHANNEL_USERNAME
         try:
-            bot.send_message(target_chat, word_post_text(word), parse_mode="HTML")
+            send_word_card(target_chat, word)
             print(f"Scheduler: posted word of the day ({word[0]})")
         except Exception as e:
             print(f"Scheduler error: {type(e).__name__}: {e}")
@@ -418,7 +532,7 @@ def cmd_word(message):
     user_used.append(word[0])
     used[uid] = user_used
     save_json(WORDS_FILE, used)
-    bot.send_message(message.chat.id, word_post_text(word), parse_mode="HTML")
+    send_word_card(message.chat.id, word)
 
 @bot.message_handler(commands=["clear"])
 def cmd_clear(message):
@@ -477,7 +591,7 @@ def on_callback(call):
             user_used.append(word[0])
             used[uid] = user_used
             save_json(WORDS_FILE, used)
-            bot.send_message(call.message.chat.id, word_post_text(word), parse_mode="HTML")
+            send_word_card(call.message.chat.id, word)
     except Exception as e:
         print(f"Callback error: {type(e).__name__}: {e}")
 
