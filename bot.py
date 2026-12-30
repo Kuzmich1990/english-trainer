@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# English Daily bot — version 8 (Pollinations, no API key)
+# English Daily bot — version 9 (aiai.by + dialog memory)
 import os
 import time
 import threading
@@ -8,9 +8,14 @@ import requests
 import telebot
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-AI_BASE_URL = os.environ.get("AI_BASE_URL", "https://text.pollinations.ai/openai")
-AI_MODEL = os.environ.get("AI_MODEL", "openai")
+AI_BASE_URL = os.environ.get("AI_BASE_URL", "https://api.aiai.by")
+AI_MODEL = os.environ.get("AI_MODEL", "deepseek-v4.1-flash")
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
+
+# Dialog memory: chat_id -> list of messages {"role": ..., "content": ...}
+HISTORY = {}
+MAX_HISTORY = 10  # how many last messages we send to the model
+
 print("=== STARTUP DIAGNOSTICS ===")
 print(f"BOT_TOKEN set: {bool(BOT_TOKEN)}")
 print(f"AI_BASE_URL: {AI_BASE_URL}")
@@ -27,23 +32,28 @@ SYSTEM_PROMPT = (
     "Then ask one short follow-up question to keep the conversation going."
 )
 
-def ask_ai(text):
-    endpoints = [
-        AI_BASE_URL.rstrip("/") + "/v1/chat/completions",
-        AI_BASE_URL.rstrip("/"),
-    ]
+def ask_ai(chat_id, text):
+    history = HISTORY.setdefault(chat_id, [])
+    history.append({"role": "user", "content": text})
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+    messages += history[-MAX_HISTORY:]
+
     payload = {
         "model": AI_MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": text},
-        ],
+        "messages": messages,
         "max_tokens": 300,
     }
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {AI_API_KEY}",
     }
+
+    endpoints = [
+        AI_BASE_URL.rstrip("/") + "/v1/chat/completions",
+        AI_BASE_URL.rstrip("/"),
+    ]
+
     for attempt in range(3):
         for url in endpoints:
             try:
@@ -53,10 +63,19 @@ def ask_ai(text):
                     reply = data["choices"][0]["message"]["content"].strip()
                     print(f"AI status: 200 (endpoint {url})")
                     print(f"AI reply: {reply[:150]}")
-                    return reply
-                print(f"AI error: HTTP {r.status_code} - {r.text[:200]}")
+                    if reply:
+                        history.append({"role": "assistant", "content": reply})
+                        if len(history) > MAX_HISTORY:
+                            del history[:-MAX_HISTORY]
+                        return reply
+                    print("AI warning: empty reply")
+                else:
+                    print(f"AI error: HTTP {r.status_code} - {r.text[:200]}")
             except Exception as e:
                 print(f"AI error: {e}")
+        # Failed: remove the user message so history stays clean
+        if history and history[-1]["role"] == "user":
+            history.pop()
         time.sleep(3 * (attempt + 1))
     return None
 
@@ -79,6 +98,7 @@ threading.Thread(target=run_health_server, daemon=True).start()
 
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
+    HISTORY.pop(message.chat.id, None)
     bot.reply_to(
         message,
         "Hi! I'm your English tutor bot.\n"
@@ -87,10 +107,15 @@ def cmd_start(message):
         "Let's practice!"
     )
 
+@bot.message_handler(commands=["clear"])
+def cmd_clear(message):
+    HISTORY.pop(message.chat.id, None)
+    bot.reply_to(message, "Memory cleared. Let's start fresh! What's on your mind?")
+
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def any_text(message):
     bot.send_chat_action(message.chat.id, "typing")
-    reply = ask_ai(message.text)
+    reply = ask_ai(message.chat.id, message.text)
     if reply:
         bot.reply_to(message, reply)
     else:
