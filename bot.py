@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# English Daily bot — version 14 (daily channel post at fixed time)
+# English Daily bot — version 15 (levels A1-B2 + structured lessons)
 import os
 import json
 import time
@@ -9,6 +9,7 @@ from datetime import datetime, timezone, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
 import telebot
+from telebot import types
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 AI_BASE_URL = os.environ.get("AI_BASE_URL", "https://api.aiai.by")
@@ -17,7 +18,7 @@ AI_MODEL_FALLBACK = os.environ.get("AI_MODEL_FALLBACK", "")
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
 AI_MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "1500"))
 
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "")          # например -1001234567890
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
 CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "english_daily_by")
 POST_HOUR_MINSK = int(os.environ.get("POST_HOUR_MINSK", "9"))
 
@@ -26,29 +27,131 @@ MAX_HISTORY = 10
 
 print("=== STARTUP DIAGNOSTICS ===")
 print(f"BOT_TOKEN set: {bool(BOT_TOKEN)}")
-print(f"AI_BASE_URL: {AI_BASE_URL}")
-print(f"AI model: {AI_MODEL}")
-print(f"AI fallback model: {AI_MODEL_FALLBACK or '(not set)'}")
-print(f"AI max_tokens: {AI_MAX_TOKENS}")
+print(f"AI model: {AI_MODEL} / fallback: {AI_MODEL_FALLBACK or '(none)'}")
 print(f"Channel target: {CHANNEL_ID or CHANNEL_USERNAME}")
 print(f"Daily post hour (Minsk): {POST_HOUR_MINSK}:00")
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
-SYSTEM_PROMPT = (
-    "You are a friendly English tutor bot for Russian-speaking beginners. "
-    "If the user writes in Russian: reply in Russian, but ALWAYS add the "
-    "English version of your answer after it (for example: 'Отлично! Попробуем "
-    "поговорить о работе. / Let's talk about work.') and gently encourage the "
-    "user to try writing a simple sentence in English themselves. "
-    "If the user writes in English: answer ONLY in simple English. "
-    "Keep answers short (2-4 sentences). "
-    "If the user makes a grammar mistake in English, first answer the point, "
-    "then show the corrected sentence, like: 'Correct: ...' "
-    "Then ask one short follow-up question to keep the conversation going."
+CHAT_SYSTEM_PROMPT = (
+    "You are a friendly English tutor bot for Russian-speaking learners. "
+    "If the user writes in Russian: reply in Russian, then ALWAYS add the "
+    "English version after it, and gently encourage them to write a simple "
+    "sentence in English. If the user writes in English: answer ONLY in "
+    "simple English. Keep answers short (2-4 sentences). If there is a "
+    "grammar mistake, show the corrected sentence like: 'Correct: ...' "
+    "Then ask one short follow-up question."
 )
 
-# ---------- WORD OF THE DAY ----------
+CHECK_SYSTEM_PROMPT = (
+    "Ты — добрый, но строгий репетитор английского. Проверяешь домашнее "
+    "задание ученика. Правила: 1) Ответь кратко по-русски: что хорошо, "
+    "какие ошибки (с английскими исправлениями). 2) Похвали за прогресс. "
+    "3) Последней строкой напиши СТРОГО один из вариантов:\n"
+    "ОЦЕНКА: ЗАЧЁТ — если задание в целом выполнено (мелкие ошибки допустимы)\n"
+    "ОЦЕНКА: ДОРАБОТАЙ — если задание не выполнено или ошибок много.\n"
+    "Не добавляй ничего после этой строки."
+)
+
+LEVEL_TEST_PROMPT = (
+    "Определи уровень английского по тексту ученика по шкале CEFR: "
+    "A1, A2, B1 или B2. Учитывай грамматику, лексику и связность. "
+    "Ответь СТРОГО одной строкой формата: УРОВЕНЬ: X1 — 1-2 предложения "
+    "почему (по-русски). Например: 'УРОВЕНЬ: A2 — простые фразы верные, "
+    "но времена путаются.'"
+)
+
+# ---------- CURRICULUM ----------
+
+LEVELS_INFO = {
+    "A1": "Начинаю с нуля — базовые фразы и простые времена",
+    "A2": "Простые фразы — могу рассказать о себе и Everyday-ситуации",
+    "B1": "Уверенный средний — свободно говорю на бытовые темы",
+    "B2": "Продвинутый — сложные времена, тонкости и стиль",
+}
+
+LESSONS = {
+    "A1": [
+        {"title": "Глагол to be (am / is / are)",
+         "theory": "В английском нельзя сказать «я красивая» без глагола. Используй am/is/are:\nI am a student. — Я студент.\nShe is happy. — Она счастливая.\nThey are friends. — Они друзья.",
+         "task": "Напиши 3 предложения о себе по образцу: «I am …». Например: возраст, профессия, настроение."},
+        {"title": "Present Simple — привычки и факты",
+         "theory": "Регулярные действия: I work. She works (с he/she/it добавляй -s).\nI drink coffee every morning.\nHe lives in Minsk.",
+         "task": "Напиши 3 предложения о том, что ты делаешь каждый день."},
+        {"title": "Вопросы и отрицания",
+         "theory": "Вопрос: Do you like tea? / Does he work?\nОтрицание: I don't like tea. / He doesn't work.\nDo/Does + основная форма глагола.",
+         "task": "Напиши 2 вопроса и 2 отрицания о своей жизни (например, про еду, работу, хобби)."},
+        {"title": "Have got и this/that",
+         "theory": "I have got a car. — У меня есть машина.\nThis is my phone. (близко) / That is his house. (далеко)\nThese/those — для множественного числа.",
+         "task": "Напиши 3 предложения: 2 с have got (что у тебя есть) и 1 с this или that."},
+        {"title": "Числа, время и дни недели",
+         "theory": "Monday, Tuesday, Wednesday… \nВремя: It is 5 o'clock. / It is half past two. — Пол третьего.\nI wake up at 7 am.",
+         "task": "Напиши, во сколько ты встаёшь и что делаешь в понедельник (2-3 предложения)."},
+        {"title": "Прошлое: was / were",
+         "theory": "I was at home yesterday. — Я был дома вчера.\nWe were tired. — Мы устали.\nwas — I/he/she/it, were — you/we/they.",
+         "task": "Расскажи 2-3 предложения: где ты был(а) вчера и какое было настроение."},
+    ],
+    "A2": [
+        {"title": "Present Continuous — что происходит сейчас",
+         "theory": "am/is/are + глагол-ing:\nI am reading a book now.\nShe is cooking dinner.\nThey are playing football.",
+         "task": "Опиши, что происходит вокруг тебя прямо сейчас (3 предложения)."},
+        {"title": "Past Simple — рассказ о прошлом",
+         "theory": "Правильные глаголы: work → worked, play → played.\nНеправильные: go → went, see → saw, have → had.\nI visited grandma last weekend.",
+         "task": "Расскажи 3 предложения о своих прошлых выходных."},
+        {"title": "Будущее: will и going to",
+         "theory": "will — решение в момент речи: I will help you!\nbe going to — план: I am going to visit Poland in summer.",
+         "task": "Напиши 2 плана на будущее с going to и 1 спонтанное обещание с will."},
+        {"title": "Сравнения: bigger, more interesting",
+         "theory": "Короткие слова: big → bigger, cheap → cheaper.\nДлинные: expensive → more expensive.\nThe best, the most interesting — превосходная степень.",
+         "task": "Сравни 2 города, 2 фильма или 2 напитка (3 предложения)."},
+        {"title": "Can, must, should",
+         "theory": "can — могу: I can swim.\nmust — должен: You must stop here.\nshould — стоит/следует: You should rest.",
+         "task": "Дай другу 3 совета с should и напиши 1 вещь, которую ты умеешь делать (can)."},
+        {"title": "Some / any и еда",
+         "theory": "some — в утверждениях: I have some milk.\nany — в вопросах и отрицаниях: Do we have any bread? I don't have any sugar.",
+         "task": "Напиши 3 предложения про еду дома: что есть, чего нет и что купишь."},
+    ],
+    "B1": [
+        {"title": "Present Perfect — опыт и результат",
+         "theory": "have/has + V3: I have seen this film. She has never been to Rome.\nМаркеры: already, just, yet, never, ever.",
+         "task": "Напиши 3 предложения о своём опыте: что ты уже делал(а) в жизни и чего никогда не делал(а)."},
+        {"title": "Past Simple vs Past Continuous",
+         "theory": "Длительное действие + короткое событие:\nI was cooking when the phone rang.\nPast Continuous: was/were + -ing.",
+         "task": "Напиши 2 предложения по схеме «я делал что-то, когда вдруг…»."},
+        {"title": "Условные предложения 1 и 2 типа",
+         "theory": "1 тип (реальное): If it rains, I will stay home.\n2 тип (нереальное): If I had money, I would travel the world.",
+         "task": "Напиши по одному предложению с If… will и If… would."},
+        {"title": "Passive voice — страдательный залог",
+         "theory": "be + V3: The cake was made by my mom.\nThis bridge was built in 1950.\nThe house is being repaired.",
+         "task": "Напиши 2 предложения в пассиве: про еду, здание или изобретение."},
+        {"title": "Фразовые глаголы",
+         "theory": "get up — вставать, give up — сдаваться, look forward to — ждать с нетерпением, run out of — заканчиваться (о запасах).",
+         "task": "Используй 3 фразовых глагола из урока в своих предложениях."},
+        {"title": "Слова-связки",
+         "theory": "however — однако, although — хотя, because of — из-за, in my opinion — по моему мнению.\nThey make speech smooth.",
+         "task": "Напиши короткое мнение (3 предложения) о соцсетях, используя however, although и in my opinion."},
+    ],
+    "B2": [
+        {"title": "Present Perfect Continuous",
+         "theory": "have/has been + -ing: I have been learning English for 3 years.\nПодчёркивает длительность процесса до сих пор.",
+         "task": "Расскажи о 2 занятиях, которыми занимаешься уже долго (for/since)."},
+        {"title": "Условные 3 типа и mixed",
+         "theory": "3 тип (упущенный шанс): If I had studied, I would have passed.\nMixed: If I had taken that job, I would live in Berlin now.",
+         "task": "Напиши 1 предложение 3 типа о своём прошлом и 1 mixed о прошлом, повлиявшем на настоящее."},
+        {"title": "Reported speech",
+         "theory": "He said (that) he was tired.\nВопрос: She asked where I lived.\nСдвиг времён: present → past.",
+         "task": "Передай чужие слова: напиши 2 предложения в косвенной речи."},
+        {"title": "Инверсия и усиление",
+         "theory": "Never have I seen such a mess!\nNot only did he arrive late, but he also forgot the documents.\nUsed для драмы и акцента.",
+         "task": "Напиши 2 восклицательных предложения с инверсией (Never have I… / Not only…)."},
+        {"title": "Коллокации и продвинутая лексика",
+         "theory": "make a decision (не do), take responsibility, heavy rain, tight deadline, narrow-minded.\nСловосочетания важнее отдельных слов.",
+         "task": "Используй 4 коллокации из урока в коротком рассказе о рабочей неделе."},
+        {"title": "Стиль: формальный и неформальный",
+         "theory": "Неформально: Hey! I'm super busy, talk later!\nФормально: Dear Mr. Smith, I regret to inform you that I am unavailable on Monday.\nWatch the tone: contractions, slang, passive.",
+         "task": "Напиши одно и то же сообщение (отказ от встречи) в двух стилях: другу и начальнику."},
+    ],
+}
 
 WORDS = [
     ("serendipity", "ˌserənˈdɪpəti", "счастливая случайность", "Finding that cafe was pure serendipity."),
@@ -69,24 +172,34 @@ WORDS = [
 ]
 
 WORDS_FILE = "used_words.json"
+USERS_FILE = "users.json"
 MINSK_TZ = timezone(timedelta(hours=3))
 
 def minsk_now():
     return datetime.now(MINSK_TZ)
 
-def load_used():
+def load_json(path, default):
     try:
-        with open(WORDS_FILE, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
     except (FileNotFoundError, json.JSONDecodeError):
-        return {}
+        return default
 
-def save_used(data):
+def save_json(path, data):
     try:
-        with open(WORDS_FILE, "w", encoding="utf-8") as f:
+        with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False)
     except OSError as e:
-        print(f"Words file error: {type(e).__name__}: {e}")
+        print(f"File error ({path}): {type(e).__name__}: {e}")
+
+def get_user(uid):
+    users = load_json(USERS_FILE, {})
+    return users.get(uid, {"level": None, "progress": {}, "awaiting": None})
+
+def set_user(uid, data):
+    users = load_json(USERS_FILE, {})
+    users[uid] = data
+    save_json(USERS_FILE, users)
 
 def word_post_text(word):
     return (
@@ -96,7 +209,52 @@ def word_post_text(word):
         f"✍️ Напиши своё предложение с этим словом — бот-репетитор проверит: @english_daily_lesson_bot"
     )
 
-# ---------- AI ----------
+def level_keyboard():
+    kb = types.InlineKeyboardMarkup()
+    for code, desc in LEVELS_INFO.items():
+        kb.add(types.InlineKeyboardButton(f"{code} — {desc}", callback_data=f"level:{code}"))
+    kb.add(types.InlineKeyboardButton("🤔 Не знаю уровень — определить за меня", callback_data="level:test"))
+    return kb
+
+def menu_keyboard():
+    kb = types.InlineKeyboardMarkup()
+    kb.add(types.InlineKeyboardButton("📚 Продолжить урок", callback_data="learn"))
+    kb.add(types.InlineKeyboardButton("🔁 Сменить уровень", callback_data="levels"))
+    kb.add(types.InlineKeyboardButton("🔤 Слово дня", callback_data="word"))
+    return kb
+
+def lesson_text(uid, data):
+    level = data["level"]
+    done = data.get("progress", {}).get(level, 0)
+    lessons = LESSONS[level]
+    if done >= len(lessons):
+        return None
+    lesson = lessons[done]
+    return (
+        f"📖 <b>Урок {done + 1} из {len(lessons)} · уровень {level}</b>\n"
+        f"<b>{lesson['title']}</b>\n\n"
+        f"{lesson['theory']}\n\n"
+        f"✍️ <b>Задание:</b> {lesson['task']}\n\n"
+        f"Пиши ответ прямо сюда — я проверю и поставлю зачёт ✅"
+    )
+
+def send_lesson(chat_id, uid):
+    data = get_user(uid)
+    if not data.get("level"):
+        bot.send_message(chat_id, "Сначала выбери уровень:", reply_markup=level_keyboard())
+        return
+    text = lesson_text(uid, data)
+    if text is None:
+        bot.send_message(
+            chat_id,
+            f"🎓 Ты прошёл все уроки уровня {data['level']}! Отличная работа.\n"
+            f"Хочешь подняться выше?",
+            reply_markup=level_keyboard(),
+        )
+        return
+    data["awaiting"] = "answer"
+    set_user(uid, data)
+    bot.send_message(chat_id, text, parse_mode="HTML")
 
 def extract_reply(data):
     try:
@@ -104,36 +262,17 @@ def extract_reply(data):
         content = (msg.get("content") or "").strip()
         if content:
             return content
-        reasoning = (msg.get("reasoning_content") or "").strip()
-        if reasoning:
-            print(f"AI note: content empty, only reasoning ({len(reasoning)} chars)")
         return ""
     except (KeyError, IndexError, TypeError):
         return ""
 
-def ask_ai(chat_id, text):
-    history = HISTORY.setdefault(chat_id, [])
-    history.append({"role": "user", "content": text})
-
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages += history[-MAX_HISTORY:]
-
+def ask_ai(messages):
     models = [AI_MODEL]
     if AI_MODEL_FALLBACK and AI_MODEL_FALLBACK != AI_MODEL:
         models.append(AI_MODEL_FALLBACK)
-
-    payload = {
-        "messages": messages,
-        "max_tokens": AI_MAX_TOKENS,
-        "temperature": 0.7,
-    }
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {AI_API_KEY}",
-    }
-
+    payload = {"messages": messages, "max_tokens": AI_MAX_TOKENS, "temperature": 0.5}
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {AI_API_KEY}"}
     url = AI_BASE_URL.rstrip("/") + "/v1/chat/completions"
-
     for attempt in range(3):
         for model in models:
             payload["model"] = model
@@ -143,26 +282,32 @@ def ask_ai(chat_id, text):
                     try:
                         data = r.json()
                     except ValueError:
-                        print(f"AI warning: not JSON from {model}: {r.text[:500]}")
+                        print(f"AI warning: not JSON from {model}: {r.text[:300]}")
                         continue
                     reply = extract_reply(data)
                     if reply:
-                        print(f"AI status: 200 (model {model}, attempt {attempt + 1})")
-                        print(f"AI reply: {reply[:150]}")
-                        history.append({"role": "assistant", "content": reply})
-                        if len(history) > MAX_HISTORY:
-                            del history[:-MAX_HISTORY]
+                        print(f"AI ok: {model}, attempt {attempt + 1}")
                         return reply
-                    print(f"AI warning: empty reply from {model}, raw: {r.text[:500]}")
+                    print(f"AI warning: empty reply from {model}")
                 else:
-                    print(f"AI error: HTTP {r.status_code} from {model}, raw: {r.text[:500]}")
+                    print(f"AI error: HTTP {r.status_code} from {model}: {r.text[:300]}")
             except Exception as e:
                 print(f"AI error: {type(e).__name__}: {e}")
-        if history and history[-1]["role"] == "user":
-            history.pop()
         time.sleep(3 * (attempt + 1))
-    print("AI error: all attempts failed")
     return None
+
+def ai_chat(chat_id, text):
+    history = HISTORY.setdefault(chat_id, [])
+    history.append({"role": "user", "content": text})
+    messages = [{"role": "system", "content": CHAT_SYSTEM_PROMPT}] + history[-MAX_HISTORY:]
+    reply = ask_ai(messages)
+    if reply:
+        history.append({"role": "assistant", "content": reply})
+        if len(history) > MAX_HISTORY:
+            del history[:-MAX_HISTORY]
+    else:
+        history.pop()
+    return reply
 
 # ---------- HEALTH SERVER ----------
 
@@ -183,10 +328,9 @@ def run_health_server():
 
 threading.Thread(target=run_health_server, daemon=True).start()
 
-# ---------- SCHEDULER (daily channel post) ----------
+# ---------- SCHEDULER ----------
 
 def scheduler_loop():
-    # день -> слово (без случайности: слово зависит от даты, повтор через 15 дней)
     while True:
         now = minsk_now()
         target = now.replace(hour=POST_HOUR_MINSK, minute=0, second=0, microsecond=0)
@@ -195,16 +339,14 @@ def scheduler_loop():
         wait = (target - now).total_seconds()
         print(f"Scheduler: next channel post at {target.strftime('%d.%m.%Y %H:%M')} Minsk (in {int(wait)} s)")
         time.sleep(wait + 10)
-
         day_index = minsk_now().toordinal() % len(WORDS)
         word = WORDS[day_index]
         target_chat = CHANNEL_ID or CHANNEL_USERNAME
         try:
             bot.send_message(target_chat, word_post_text(word), parse_mode="HTML")
-            print(f"Scheduler: posted word of the day to channel ({word[0]})")
+            print(f"Scheduler: posted word of the day ({word[0]})")
         except Exception as e:
             print(f"Scheduler error: {type(e).__name__}: {e}")
-        # доспим до следующего дня, чтобы не задублировать пост
         time.sleep(3600)
 
 threading.Thread(target=scheduler_loop, daemon=True).start()
@@ -213,52 +355,212 @@ threading.Thread(target=scheduler_loop, daemon=True).start()
 
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
+    uid = str(message.chat.id)
     HISTORY.pop(message.chat.id, None)
-    bot.reply_to(
-        message,
-        "Привет! Я твой репетитор английского 🇬🇧\n"
-        "Пиши мне по-русски или по-английски — я помогу учить язык: "
-        "отвечу на русском с английским переводом, а когда напишешь по-английски — "
-        "буду общаться на английском и исправлять ошибки.\n"
-        "Каждый день — новое слово: /word\n"
-        "Наш канал со словами дня: @english_daily_by\n"
-        "Начнём? Напиши что-нибудь!"
-    )
+    data = get_user(uid)
+    if data.get("level"):
+        bot.send_message(
+            message.chat.id,
+            "С возвращением! 🇬🇧\nВыбирай, чем займёмся:",
+            reply_markup=menu_keyboard(),
+        )
+    else:
+        bot.send_message(
+            message.chat.id,
+            "Привет! Я твой репетитор английского 🇬🇧\n\n"
+            "Здесь не просто слова — здесь полноценные уроки: короткая теория, "
+            "задание, проверка и переход к следующей теме.\n\n"
+            "Чтобы подобрать курс, выбери свой уровень:",
+            reply_markup=level_keyboard(),
+        )
+
+@bot.message_handler(commands=["learn"])
+def cmd_learn(message):
+    send_lesson(message.chat.id, str(message.chat.id))
+
+@bot.message_handler(commands=["levels"])
+def cmd_levels(message):
+    bot.send_message(message.chat.id, "Выбери уровень (прогресс каждого уровня сохраняется):",
+                     reply_markup=level_keyboard())
+
+@bot.message_handler(commands=["progress"])
+def cmd_progress(message):
+    data = get_user(str(message.chat.id))
+    if not data.get("level"):
+        bot.send_message(message.chat.id, "Сначала выбери уровень:", reply_markup=level_keyboard())
+        return
+    lines = []
+    for code in ["A1", "A2", "B1", "B2"]:
+        done = data.get("progress", {}).get(code, 0)
+        total = len(LESSONS[code])
+        bar = "🟩" * (done * 10 // total) + "⬜" * (10 - done * 10 // total)
+        mark = " 👈 текущий" if code == data["level"] else ""
+        lines.append(f"{code}: {bar} {done}/{total}{mark}")
+    bot.send_message(message.chat.id, "📊 Твой прогресс:\n\n" + "\n".join(lines))
+
+@bot.message_handler(commands=["word"])
+def cmd_word(message):
+    uid = str(message.chat.id)
+    used = load_json(WORDS_FILE, {})
+    user_used = used.get(uid, [])
+    available = [w for w in WORDS if w[0] not in user_used] or WORDS
+    if not available:
+        user_used = []
+        available = WORDS
+    word = random.choice(available)
+    user_used.append(word[0])
+    used[uid] = user_used
+    save_json(WORDS_FILE, used)
+    bot.send_message(message.chat.id, word_post_text(word), parse_mode="HTML")
 
 @bot.message_handler(commands=["clear"])
 def cmd_clear(message):
     HISTORY.pop(message.chat.id, None)
-    bot.reply_to(message, "Память очищена. Начинаем заново! О чём поговорим?")
+    bot.send_message(message.chat.id, "Память диалога очищена. Начинаем заново! О чём поговорим?")
 
-@bot.message_handler(commands=["word"])
-def cmd_word(message):
-    user_id = str(message.chat.id)
-    used = load_used()
-    user_used = used.get(user_id, [])
-
-    available = [w for w in WORDS if w[0] not in user_used]
-    if not available:
-        user_used = []
-        available = WORDS
-
-    word = random.choice(available)
-    user_used.append(word[0])
-    used[user_id] = user_used
-    save_used(used)
-
-    bot.send_message(message.chat.id, word_post_text(word), parse_mode="HTML")
+@bot.callback_query_handler(func=lambda c: True)
+def on_callback(call):
+    uid = str(call.message.chat.id)
+    data = get_user(uid)
+    try:
+        if call.data.startswith("level:"):
+            code = call.data.split(":", 1)[1]
+            if code == "test":
+                data["awaiting"] = "level_test"
+                set_user(uid, data)
+                bot.answer_callback_query(call.id)
+                bot.send_message(
+                    call.message.chat.id,
+                    "Напиши 3-5 предложений о себе по-английски: кто ты, чем занимаешься, "
+                    "почему учишь язык. Не волнуйся об ошибках — я определю уровень именно по тому, "
+                    "как ты пишешь естественно ✍️",
+                )
+                return
+            data["level"] = code
+            data["awaiting"] = None
+            data.setdefault("progress", {})
+            set_user(uid, data)
+            bot.answer_callback_query(call.id)
+            done = data.get("progress", {}).get(code, 0)
+            bot.send_message(
+                call.message.chat.id,
+                f"Отлично! Уровень <b>{code}</b> выбран.\n"
+                f"{LEVELS_INFO[code]}.\n\n"
+                f"Пройдено уроков на этом уровне: {done} из {len(LESSONS[code])}.\n"
+                f"Первый урок уже ждёт:",
+                parse_mode="HTML",
+            )
+            send_lesson(call.message.chat.id, uid)
+        elif call.data == "learn":
+            bot.answer_callback_query(call.id)
+            send_lesson(call.message.chat.id, uid)
+        elif call.data == "levels":
+            bot.answer_callback_query(call.id)
+            bot.send_message(call.message.chat.id, "Выбери уровень:",
+                             reply_markup=level_keyboard())
+        elif call.data == "word":
+            bot.answer_callback_query(call.id)
+            used = load_json(WORDS_FILE, {})
+            user_used = used.get(uid, [])
+            available = [w for w in WORDS if w[0] not in user_used] or WORDS
+            word = random.choice(available)
+            user_used.append(word[0])
+            used[uid] = user_used
+            save_json(WORDS_FILE, used)
+            bot.send_message(call.message.chat.id, word_post_text(word), parse_mode="HTML")
+    except Exception as e:
+        print(f"Callback error: {type(e).__name__}: {e}")
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def any_text(message):
+    uid = str(message.chat.id)
+    data = get_user(uid)
+
+    if data.get("awaiting") == "level_test":
+        data["awaiting"] = None
+        set_user(uid, data)
+        bot.send_chat_action(message.chat.id, "typing")
+        reply = ask_ai([
+            {"role": "system", "content": LEVEL_TEST_PROMPT},
+            {"role": "user", "content": f"Текст ученика:\n{message.text}"},
+        ])
+        if reply and "УРОВЕНЬ:" in reply:
+            parts = reply.split("УРОВЕНЬ:", 1)[1].strip().split()
+            level = parts[0].split()[0].upper().replace(",", "")[:2]
+            if level in LEVELS_INFO:
+                data["level"] = level
+                data["awaiting"] = None
+                set_user(uid, data)
+                bot.send_message(
+                    message.chat.id,
+                    f"Определил: твой уровень <b>{level}</b>.\n{reply.split(chr(10))[-1] if reply else ''}\n\n"
+                    f"Начинаем курс {level} — вот первый урок:",
+                    parse_mode="HTML",
+                )
+                send_lesson(message.chat.id, uid)
+                return
+        bot.send_message(
+            message.chat.id,
+            "Не смог точно определить уровень — выбери вручную, это займёт секунду:",
+            reply_markup=level_keyboard(),
+        )
+        return
+
+    if data.get("awaiting") == "answer":
+        level = data["level"]
+        done = data.get("progress", {}).get(level, 0)
+        lessons = LESSONS[level]
+        if done >= len(lessons):
+            data["awaiting"] = None
+            set_user(uid, data)
+            send_lesson(message.chat.id, uid)
+            return
+        lesson = lessons[done]
+        bot.send_chat_action(message.chat.id, "typing")
+        reply = ask_ai([
+            {"role": "system", "content": CHECK_SYSTEM_PROMPT},
+            {"role": "user", "content":
+                f"Уровень ученика: {level}\n"
+                f"Тема урока: {lesson['title']}\n"
+                f"Теория урока:\n{lesson['theory']}\n"
+                f"Задание: {lesson['task']}\n\n"
+                f"Ответ ученика:\n{message.text}"},
+        ])
+        if not reply:
+            bot.send_message(message.chat.id, "Извини, проверка не прошла — попробуй отправить ответ ещё раз.")
+            return
+        passed = "ОЦЕНКА: ЗАЧЁТ" in reply.upper()
+        clean_reply = reply.split("ОЦЕНКА:")[0].strip()
+        if passed:
+            data.setdefault("progress", {})[level] = done + 1
+            data["awaiting"] = None
+            set_user(uid, data)
+            done_new = done + 1
+            if done_new >= len(lessons):
+                bot.send_message(
+                    message.chat.id,
+                    f"{clean_reply}\n\n🎓 Это был последний урок уровня {level}! "
+                    f"Ты прошёл весь курс. Хочешь перейти на следующий уровень?",
+                    reply_markup=level_keyboard(),
+                )
+            else:
+                kb = types.InlineKeyboardMarkup()
+                kb.add(types.InlineKeyboardButton("➡️ Следующий урок", callback_data="learn"))
+                bot.send_message(
+                    message.chat.id,
+                    f"✅ Зачёт! Урок {done_new} из {len(lessons)} пройден.\n\n{clean_reply}",
+                    reply_markup=kb,
+                )
+        else:
+            bot.send_message(message.chat.id, f"📝 {clean_reply}\n\nПодправь и пришли ответ снова — я перечитаю 🙌")
+        return
+
     bot.send_chat_action(message.chat.id, "typing")
-    reply = ask_ai(message.chat.id, message.text)
+    reply = ai_chat(message.chat.id, message.text)
     if reply:
         bot.reply_to(message, reply)
     else:
-        bot.reply_to(
-            message,
-            "Извини, что-то пошло не так. Попробуй ещё раз через минуту."
-        )
+        bot.reply_to(message, "Извини, что-то пошло не так. Попробуй ещё раз через минуту.")
 
 print("Bot starting polling...")
 while True:
