@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# English Daily bot — version 9 (aiai.by + dialog memory)
+# English Daily bot — version 10 (aiai.by + memory + RU/EN bilingual mode)
 import os
 import time
 import threading
@@ -24,10 +24,14 @@ print(f"AI model: {AI_MODEL}")
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
 SYSTEM_PROMPT = (
-    "You are a friendly English tutor bot. "
-    "Answer ONLY in simple English. "
+    "You are a friendly English tutor bot for Russian-speaking beginners. "
+    "If the user writes in Russian: reply in Russian, but ALWAYS add the "
+    "English version of your answer after it (for example: 'Отлично! Попробуем "
+    "поговорить о работе. / Let's talk about work.') and gently encourage the "
+    "user to try writing a simple sentence in English themselves. "
+    "If the user writes in English: answer ONLY in simple English. "
     "Keep answers short (2-4 sentences). "
-    "If the user makes a grammar mistake, first answer the point, "
+    "If the user makes a grammar mistake in English, first answer the point, "
     "then show the corrected sentence, like: 'Correct: ...' "
     "Then ask one short follow-up question to keep the conversation going."
 )
@@ -101,16 +105,17 @@ def cmd_start(message):
     HISTORY.pop(message.chat.id, None)
     bot.reply_to(
         message,
-        "Hi! I'm your English tutor bot.\n"
-        "Just write me anything in English and I will answer, "
-        "correct your mistakes and keep the conversation going. "
-        "Let's practice!"
+        "Привет! Я твой репетитор английского 🇬🇧\n"
+        "Пиши мне по-русски или по-английски — я помогу учить язык: "
+        "отвечу на русском с английским переводом, а когда напишешь по-английски — "
+        "буду общаться на английском и исправлять ошибки.\n"
+        "Начнём? Напиши что-нибудь!"
     )
 
 @bot.message_handler(commands=["clear"])
 def cmd_clear(message):
     HISTORY.pop(message.chat.id, None)
-    bot.reply_to(message, "Memory cleared. Let's start fresh! What's on your mind?")
+    bot.reply_to(message, "Память очищена. Начинаем заново! О чём поговорим?")
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def any_text(message):
@@ -121,7 +126,7 @@ def any_text(message):
     else:
         bot.reply_to(
             message,
-            "Sorry, something went wrong. Please try again in a moment."
+            "Извини, что-то пошло не так. Попробуй ещё раз через минуту."
         )
 
 print("Bot starting polling...")
