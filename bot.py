@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-# English Daily bot — version 13 (word of the day added)
+# English Daily bot — version 14 (daily channel post at fixed time)
 import os
 import json
 import time
 import random
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import requests
 import telebot
@@ -17,6 +17,10 @@ AI_MODEL_FALLBACK = os.environ.get("AI_MODEL_FALLBACK", "")
 AI_API_KEY = os.environ.get("AI_API_KEY", "")
 AI_MAX_TOKENS = int(os.environ.get("AI_MAX_TOKENS", "1500"))
 
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "")          # например -1001234567890
+CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "english_daily_by")
+POST_HOUR_MINSK = int(os.environ.get("POST_HOUR_MINSK", "9"))
+
 HISTORY = {}
 MAX_HISTORY = 10
 
@@ -26,6 +30,8 @@ print(f"AI_BASE_URL: {AI_BASE_URL}")
 print(f"AI model: {AI_MODEL}")
 print(f"AI fallback model: {AI_MODEL_FALLBACK or '(not set)'}")
 print(f"AI max_tokens: {AI_MAX_TOKENS}")
+print(f"Channel target: {CHANNEL_ID or CHANNEL_USERNAME}")
+print(f"Daily post hour (Minsk): {POST_HOUR_MINSK}:00")
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
@@ -63,6 +69,10 @@ WORDS = [
 ]
 
 WORDS_FILE = "used_words.json"
+MINSK_TZ = timezone(timedelta(hours=3))
+
+def minsk_now():
+    return datetime.now(MINSK_TZ)
 
 def load_used():
     try:
@@ -77,6 +87,14 @@ def save_used(data):
             json.dump(data, f, ensure_ascii=False)
     except OSError as e:
         print(f"Words file error: {type(e).__name__}: {e}")
+
+def word_post_text(word):
+    return (
+        f"📅 Слово дня — {minsk_now().strftime('%d.%m.%Y')}\n\n"
+        f"🔤 <b>{word[0]}</b> [{word[1]}] — {word[2]}\n\n"
+        f"💬 {word[3]}\n\n"
+        f"✍️ Напиши своё предложение с этим словом — бот-репетитор проверит: @english_daily_lesson_bot"
+    )
 
 # ---------- AI ----------
 
@@ -165,6 +183,32 @@ def run_health_server():
 
 threading.Thread(target=run_health_server, daemon=True).start()
 
+# ---------- SCHEDULER (daily channel post) ----------
+
+def scheduler_loop():
+    # день -> слово (без случайности: слово зависит от даты, повтор через 15 дней)
+    while True:
+        now = minsk_now()
+        target = now.replace(hour=POST_HOUR_MINSK, minute=0, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        wait = (target - now).total_seconds()
+        print(f"Scheduler: next channel post at {target.strftime('%d.%m.%Y %H:%M')} Minsk (in {int(wait)} s)")
+        time.sleep(wait + 10)
+
+        day_index = minsk_now().toordinal() % len(WORDS)
+        word = WORDS[day_index]
+        target_chat = CHANNEL_ID or CHANNEL_USERNAME
+        try:
+            bot.send_message(target_chat, word_post_text(word), parse_mode="HTML")
+            print(f"Scheduler: posted word of the day to channel ({word[0]})")
+        except Exception as e:
+            print(f"Scheduler error: {type(e).__name__}: {e}")
+        # доспим до следующего дня, чтобы не задублировать пост
+        time.sleep(3600)
+
+threading.Thread(target=scheduler_loop, daemon=True).start()
+
 # ---------- HANDLERS ----------
 
 @bot.message_handler(commands=["start"])
@@ -177,6 +221,7 @@ def cmd_start(message):
         "отвечу на русском с английским переводом, а когда напишешь по-английски — "
         "буду общаться на английском и исправлять ошибки.\n"
         "Каждый день — новое слово: /word\n"
+        "Наш канал со словами дня: @english_daily_by\n"
         "Начнём? Напиши что-нибудь!"
     )
 
@@ -201,16 +246,7 @@ def cmd_word(message):
     used[user_id] = user_used
     save_used(used)
 
-    now = datetime.now(timezone.utc).strftime("%d.%m.%Y")
-    bot.send_message(
-        message.chat.id,
-        f"📅 Слово дня — {now}\n\n"
-        f"🔤 <b>{word[0]}</b>  [{word[1]}]\n"
-        f"🇷🇺 {word[2]}\n\n"
-        f"💬 {word[3]}\n\n"
-        f"Напиши своё предложение с этим словом — я проверю! ✍️",
-        parse_mode="HTML",
-    )
+    bot.send_message(message.chat.id, word_post_text(word), parse_mode="HTML")
 
 @bot.message_handler(func=lambda m: True, content_types=["text"])
 def any_text(message):
