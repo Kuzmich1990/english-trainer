@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# English Daily bot — version 16 (levels + lessons + image cards for posts)
+# English Daily bot — version 17 (catch-up scheduler + /postnow + image cards)
 import os
 import io
 import json
@@ -176,6 +176,7 @@ WORDS = [
 
 WORDS_FILE = "used_words.json"
 USERS_FILE = "users.json"
+LAST_POST_FILE = "last_post.json"
 MINSK_TZ = timezone(timedelta(hours=3))
 
 def minsk_now():
@@ -454,21 +455,23 @@ threading.Thread(target=run_health_server, daemon=True).start()
 def scheduler_loop():
     while True:
         now = minsk_now()
+        today = now.strftime("%Y-%m-%d")
+        last = load_json(LAST_POST_FILE, {})
+        if last.get("date") != today and now.hour >= POST_HOUR_MINSK:
+            word = WORDS[now.toordinal() % len(WORDS)]
+            target_chat = CHANNEL_ID or CHANNEL_USERNAME
+            try:
+                send_word_card(target_chat, word)
+                save_json(LAST_POST_FILE, {"date": today})
+                print(f"Scheduler: posted word of the day ({word[0]})")
+            except Exception as e:
+                print(f"Scheduler error: {type(e).__name__}: {e}")
         target = now.replace(hour=POST_HOUR_MINSK, minute=0, second=0, microsecond=0)
         if target <= now:
             target += timedelta(days=1)
         wait = (target - now).total_seconds()
         print(f"Scheduler: next channel post at {target.strftime('%d.%m.%Y %H:%M')} Minsk (in {int(wait)} s)")
-        time.sleep(wait + 10)
-        day_index = minsk_now().toordinal() % len(WORDS)
-        word = WORDS[day_index]
-        target_chat = CHANNEL_ID or CHANNEL_USERNAME
-        try:
-            send_word_card(target_chat, word)
-            print(f"Scheduler: posted word of the day ({word[0]})")
-        except Exception as e:
-            print(f"Scheduler error: {type(e).__name__}: {e}")
-        time.sleep(3600)
+        time.sleep(min(wait + 10, 3600))
 
 threading.Thread(target=scheduler_loop, daemon=True).start()
 
@@ -533,6 +536,13 @@ def cmd_word(message):
     used[uid] = user_used
     save_json(WORDS_FILE, used)
     send_word_card(message.chat.id, word)
+
+@bot.message_handler(commands=["postnow"])
+def cmd_postnow(message):
+    word = WORDS[minsk_now().toordinal() % len(WORDS)]
+    send_word_card(CHANNEL_ID or CHANNEL_USERNAME, word)
+    save_json(LAST_POST_FILE, {"date": minsk_now().strftime("%Y-%m-%d")})
+    bot.send_message(message.chat.id, "Пост ушёл в канал ✅ Проверь — он там?")
 
 @bot.message_handler(commands=["clear"])
 def cmd_clear(message):
